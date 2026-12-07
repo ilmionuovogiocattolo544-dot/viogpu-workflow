@@ -1,0 +1,55 @@
+name: Viogpu Driver Package Builder
+
+on:
+  workflow_dispatch:
+    inputs:
+      arch:
+        description: "Architettura target (amd64 o arm64)"
+        required: true
+        default: "amd64"
+        type: choice
+        options:
+          - amd64
+          - arm64
+      bundle:
+        description: "Formato artifact (files oppure tar)"
+        required: true
+        default: "files"
+        type: choice
+        options:
+          - files
+          - tar
+
+jobs:
+  build-viogpu:
+    runs-on: ubuntu-26.04
+    steps:
+      - name: Install tools
+        run: sudo apt-get update && sudo apt-get install -y p7zip-full
+
+      - name: Extract viogpu driver files from virtio-win.iso
+        run: |
+          mkdir -p work out
+          curl -fSL "https://fedorapeople.org/groups/virt/virtio-win/direct-downloads/stable-virtio/virtio-win.iso" -o work/virtio-win.iso
+          7z e work/virtio-win.iso -oout "viogpu/*/${{ inputs.arch }}/viogpu.inf" "viogpu/*/${{ inputs.arch }}/viogpu.sys" "viogpu/*/${{ inputs.arch }}/viogpu.cat" -r || true
+          rm -rf work
+          ls -lh out/
+          test -s out/viogpu.inf
+          test -s out/viogpu.sys
+          test -s out/viogpu.cat
+          ! grep -qi "Unauthorized" out/viogpu.inf
+          sha256sum out/* > out/SHA256SUMS.txt
+
+      - name: Optional tar packaging
+        if: inputs.bundle == 'tar'
+        run: |
+          tar -czf "viogpu-${{ inputs.arch }}.tar.gz" -C out .
+          rm -rf out/*
+          mv "viogpu-${{ inputs.arch }}.tar.gz" out/
+          sha256sum out/* > out/SHA256SUMS.txt
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: viogpu-${{ inputs.arch }}-${{ inputs.bundle }}
+          path: out/*
