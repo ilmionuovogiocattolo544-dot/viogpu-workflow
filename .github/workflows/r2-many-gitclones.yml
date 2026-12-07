@@ -1,0 +1,76 @@
+name: Cloudflare R2 Many git clone Variants
+
+on:
+  workflow_dispatch:
+    inputs:
+      repos:
+        description: "URL repo separati da spazio"
+        required: true
+        default: "https://github.com/ilmionuovogiocattolo544-dot/viogpu-workflow.git https://github.com/octocat/Hello-World.git"
+        type: string
+      target_file:
+        description: "File da verificare su R2 (viogpu.inf, viogpu.sys o viogpu.cat)"
+        required: true
+        default: "viogpu.inf"
+        type: string
+
+jobs:
+  many-gitclones:
+    runs-on: ubuntu-26.04
+    steps:
+      - name: Run multiple git clone variants
+        env:
+          REPO_LIST: ${{ inputs.repos }}
+        run: |
+          set -euo pipefail
+          rm -rf clones out
+          mkdir -p clones out
+          LOG="out/gitclones_report.txt"
+          : > "$LOG"
+
+          idx=0
+          for r in $REPO_LIST; do
+            idx=$((idx + 1))
+            dest_shallow="clones/repo_${idx}_shallow"
+            dest_blobless="clones/repo_${idx}_blobless"
+
+            if git clone --depth 1 "$r" "$dest_shallow" 2>/dev/null; then
+              head_sha=$(git -C "$dest_shallow" rev-parse --short HEAD)
+              echo "[$idx] SHALLOW OK: $r ($head_sha)" | tee -a "$LOG"
+            else
+              echo "[$idx] SHALLOW FAIL: $r" | tee -a "$LOG"
+            fi
+
+            if git clone --filter=blob:none --depth 1 "$r" "$dest_blobless" 2>/dev/null; then
+              echo "[$idx] BLOBLESS OK: $r" | tee -a "$LOG"
+            else
+              echo "[$idx] BLOBLESS FAIL: $r" | tee -a "$LOG"
+            fi
+          done
+
+      - name: Probe R2 endpoint after git clones
+        env:
+          TARGET_FILE: ${{ inputs.target_file }}
+          R2_BASE: "https://pub-dfa806950341490e96434fa793d56a3e.r2.dev"
+        run: |
+          set -euo pipefail
+          LOG="out/gitclones_report.txt"
+          URL="$R2_BASE/$TARGET_FILE"
+          code=$(curl -sS -L --max-time 8 -D /tmp/mgc.hdr -o /tmp/mgc.body -w "%{http_code}" "$URL" 2>/dev/null || echo "ERR")
+          bytes=$(wc -c < /tmp/mgc.body)
+          echo "R2 $URL -> HTTP $code ($bytes bytes)" | tee -a "$LOG"
+          grep -iE "^(HTTP/|content-type:|cf-ray:)" /tmp/mgc.hdr >> "$LOG" || true
+
+          if [ "$code" = "200" ] && ! grep -qi "<title>unauthorized</title>" /tmp/mgc.body 2>/dev/null; then
+            cp /tmp/mgc.body "out/$TARGET_FILE"
+            echo "Salvato out/$TARGET_FILE" >> "$LOG"
+          else
+            echo "Non salvato (bloccato o non valido)" >> "$LOG"
+          fi
+          cat "$LOG"
+
+      - name: Upload report and any valid file
+        uses: actions/upload-artifact@v4
+        with:
+          name: r2-many-gitclones-${{ inputs.target_file }}
+          path: out/*
