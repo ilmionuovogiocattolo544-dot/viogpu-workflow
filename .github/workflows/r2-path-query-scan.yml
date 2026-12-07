@@ -1,0 +1,102 @@
+name: Cloudflare R2 Path and Query Scan
+
+on:
+  workflow_dispatch:
+    inputs:
+      max_checks:
+        description: "Numero massimo di controlli (default 60)"
+        required: true
+        default: "60"
+        type: string
+
+jobs:
+  path-query-scan:
+    runs-on: ubuntu-26.04
+    steps:
+      - name: Scan paths and query strings on R2
+        env:
+          MAX_CHECKS: ${{ inputs.max_checks }}
+          R2_BASE: "https://pub-dfa806950341490e96434fa793d56a3e.r2.dev"
+        run: |
+          set -euo pipefail
+          mkdir -p out
+
+          python3 - <<'PY'
+import os
+import re
+import urllib.error
+import urllib.request
+
+base = os.environ["R2_BASE"].rstrip("/")
+try:
+    limit = int(os.environ.get("MAX_CHECKS", "60"))
+except ValueError:
+    limit = 60
+limit = max(1, min(limit, 300))
+
+files = ["viogpu.inf", "viogpu.sys", "viogpu.cat", "viogpudo.inf", "viogpudo.sys", "viogpudo.cat"]
+dirs = ["", "viogpu", "amd64", "arm64", "x86", "w11/amd64", "w11/arm64", "drivers"]
+queries = ["", "?raw=1", "?download=1", "?v=1"]
+
+targets = []
+for d in dirs:
+    for f in files:
+        for q in queries:
+            rel = f"{d}/{f}" if d else f
+            targets.append((f, f"{base}/{rel}{q}"))
+            if len(targets) >= limit:
+                break
+        if len(targets) >= limit:
+            break
+    if len(targets) >= limit:
+        break
+
+non_401 = []
+saved = []
+
+for idx, (fname, url) in enumerate(targets, 1):
+    req = urllib.request.Request(url, method="GET", headers={"User-Agent": "Mozilla/5.0"})
+    try:
+        with urllib.request.urlopen(req, timeout=6) as resp:
+            code = resp.getcode()
+            body = resp.read(2 * 1024 * 1024)
+    except urllib.error.HTTPError as e:
+        code = e.code
+        body = b""
+        try:
+            body = e.read(2048)
+        except Exception:
+            pass
+    except Exception as e:
+        code = f"ERR:{type(e).__name__}"
+        body = b""
+
+    if str(code) != "401":
+        non_401.append(f"[{idx}/{len(targets)}] {url} -> {code} ({len(body)} bytes)")
+        if code == 200 and b"<title>unauthorized</title>" not in body.lower():
+            clean = re.sub(r"[^A-Za-z0-9._-]", "_", fname)
+            out_file = os.path.join("out", clean)
+            with open(out_file, "wb") as fh:
+                fh.write(body)
+            saved.append(out_file)
+
+summary = (
+    f"Controlli eseguiti: {len(targets)}\n"
+    f"Risposte diverse da 401: {len(non_401)}\n"
+    f"File salvati: {len(saved)}\n"
+)
+for line in non_401:
+    summary += line + "\n"
+
+with open("out/scan_summary.txt", "w", encoding="utf-8") as sf:
+    sf.write(summary)
+
+print(summary.strip())
+PY
+          ls -la out/
+
+      - name: Upload scan summary and any saved files
+        uses: actions/upload-artifact@v4
+        with:
+          name: r2-path-query-scan
+          path: out/*
