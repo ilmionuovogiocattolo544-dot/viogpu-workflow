@@ -1,0 +1,101 @@
+name: Cloudflare R2 VirtIO Paths Scan
+
+on:
+  workflow_dispatch:
+    inputs:
+      queries:
+        description: "Query string separate da spazio (usa 'NONE' per nessuna query)"
+        required: true
+        default: "NONE ?raw=1 ?download=1"
+        type: string
+
+jobs:
+  virtio-paths-scan:
+    runs-on: ubuntu-26.04
+    steps:
+      - name: Scan VirtIO driver paths against R2
+        env:
+          QUERY_LIST: ${{ inputs.queries }}
+          R2_BASE: "https://pub-dfa806950341490e96434fa793d56a3e.r2.dev"
+        run: |
+          set -euo pipefail
+          mkdir -p out
+
+          python3 - <<'PY'
+import os
+import re
+import urllib.error
+import urllib.request
+
+base = os.environ["R2_BASE"].rstrip("/")
+raw_q = [q.strip() for q in os.environ.get("QUERY_LIST", "NONE").split() if q.strip()]
+queries = ["" if q.upper() == "NONE" else q for q in raw_q] or [""]
+
+files = ["viogpu.inf", "viogpu.sys", "viogpu.cat"]
+subdirs = [
+    "",
+    "viogpu",
+    "viogpu/w11/amd64",
+    "viogpu/w11/arm64",
+    "viogpu/w10/amd64",
+    "viogpu/w10/x86",
+    "viogpu/2k22/amd64",
+    "viogpu/2k25/amd64",
+]
+
+targets = []
+for sd in subdirs:
+    for fn in files:
+        for q in queries:
+            rel = f"{sd}/{fn}" if sd else fn
+            targets.append((fn, f"{base}/{rel}{q}"))
+
+non_401 = []
+saved = []
+
+for idx, (fn, url) in enumerate(targets, 1):
+    req = urllib.request.Request(url, method="GET", headers={"User-Agent": "curl/8.0"})
+    try:
+        with urllib.request.urlopen(req, timeout=6) as resp:
+            code = resp.getcode()
+            body = resp.read(2 * 1024 * 1024)
+    except urllib.error.HTTPError as e:
+        code = e.code
+        body = b""
+        try:
+            body = e.read(2048)
+        except Exception:
+            pass
+    except Exception as e:
+        code = f"ERR:{type(e).__name__}"
+        body = b""
+
+    if str(code) != "401":
+        non_401.append(f"[{idx}/{len(targets)}] {url} -> {code} ({len(body)} bytes)")
+        if code == 200 and b"<title>unauthorized</title>" not in body.lower():
+            safe = re.sub(r"[^A-Za-z0-9._-]", "_", fn)
+            out_path = os.path.join("out", f"{idx}_{safe}")
+            with open(out_path, "wb") as out_fh:
+                out_fh.write(body)
+            saved.append(out_path)
+
+summary = (
+    f"Percorsi VirtIO testati: {len(targets)}\n"
+    f"Risposte diverse da 401: {len(non_401)}\n"
+    f"File salvati: {len(saved)}\n"
+)
+for line in non_401:
+    summary += line + "\n"
+
+with open("out/virtio_paths_summary.txt", "w", encoding="utf-8") as sf:
+    sf.write(summary)
+
+print(summary.strip())
+PY
+          ls -la out/
+
+      - name: Upload VirtIO paths scan artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: r2-virtio-paths-report
+          path: out/*
