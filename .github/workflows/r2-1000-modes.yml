@@ -1,0 +1,80 @@
+name: Cloudflare R2 1000 Modes Runner
+
+on:
+  workflow_dispatch:
+    inputs:
+      count:
+        description: "Numero di varianti da generare e testare (fino a 1000)"
+        required: true
+        default: "1000"
+        type: string
+
+jobs:
+  run-1000-modes:
+    runs-on: ubuntu-26.04
+    steps:
+      - name: Generate up to 1000 R2 request modes and test
+        run: |
+          mkdir -p out work
+          BASE="https://pub-dfa806950341490e96434fa793d56a3e.r2.dev"
+          N="${{ inputs.count }}"
+
+          python3 - <<'PY' > work/modes.txt
+import os
+
+base = "https://pub-dfa806950341490e96434fa793d56a3e.r2.dev"
+limit = int(os.environ.get("N", "1000"))
+
+files = ["viogpu.inf", "viogpu.sys", "viogpu.cat", "viogpudo.inf", "viogpudo.sys", "viogpudo.cat"]
+dirs = ["", "viogpu", "viogpu/amd64", "viogpu/arm64", "viogpu/x86", "w11/amd64", "w11/arm64", "w10/amd64", "w10/x86", "drivers", "driver", "virtio", "out", "files", "bin"]
+queries = ["", "?raw=1", "?download=1", "?alt=media", "?v=1", "?v=2", "?t=0"]
+methods = ["GET", "HEAD"]
+
+modes = []
+for m in methods:
+    for d in dirs:
+        for f in files:
+            for q in queries:
+                path = f"{d}/{f}" if d else f
+                modes.append(f"{m}\t{base}/{path}{q}")
+                if len(modes) >= limit:
+                    break
+            if len(modes) >= limit:
+                break
+        if len(modes) >= limit:
+            break
+    if len(modes) >= limit:
+        break
+
+for idx, item in enumerate(modes, 1):
+    print(f"{idx}\t{item}")
+PY
+
+          total=$(wc -l < work/modes.txt)
+          non401=0
+          while IFS=$'\t' read -r idx method url; do
+            if [ "$method" = "HEAD" ]; then
+              code=$(curl -sS -I -L --max-time 5 -o /tmp/m.out -w "%{http_code}" "$url" || echo "ERR")
+            else
+              code=$(curl -sS -L --max-time 5 -o /tmp/m.out -w "%{http_code}" "$url" || echo "ERR")
+            fi
+            if [ "$code" != "401" ]; then
+              non401=$((non401 + 1))
+              echo "[$idx/$total] $method $url -> HTTP $code" | tee -a out/non401.log
+              if [ "$method" = "GET" ] && [ "$code" = "200" ] && ! grep -qi "<title>Unauthorized</title>" /tmp/m.out; then
+                safe=$(echo "$url" | sed 's|https://[^/]*/||; s|[/?&=]|_|g')
+                cp /tmp/m.out "out/${safe:-hit_$idx}.bin"
+              fi
+            fi
+          done < work/modes.txt
+
+          echo "Totale varianti testate: $total | Risposte diverse da 401: $non401" > out/report.txt
+          cat out/report.txt
+          ls -la out/ || true
+
+      - name: Upload report and any non-401 results
+        uses: actions/upload-artifact@v4
+        with:
+          name: r2-1000-modes-report
+          path: out/*
+          if-no-files-found: warn
