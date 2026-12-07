@@ -1,40 +1,32 @@
-name: Probe Cloudflare R2 viogpu
+name: Cloudflare R2 Endpoint Probe
 
 on:
   workflow_dispatch:
 
 jobs:
-  probe-r2:
+  cf-probe:
     runs-on: ubuntu-26.04
     steps:
-      - name: Probe Cloudflare R2 URLs and keep non-401 files
-        env:
-          R2_AUTH_HEADER: ${{ secrets.R2_AUTH_HEADER }}
+      - name: Probe Cloudflare R2 endpoint for viogpu files
         run: |
           mkdir -p out
           BASE="https://pub-dfa806950341490e96434fa793d56a3e.r2.dev"
-
           for f in viogpu.inf viogpu.sys viogpu.cat; do
-            ARGS=(-sS -L -o "/tmp/$f.raw" -w "%{http_code}")
-            if [ -n "$R2_AUTH_HEADER" ]; then
-              ARGS+=(-H "Authorization: $R2_AUTH_HEADER")
-            fi
-            code=$(curl "${ARGS[@]}" "$BASE/$f" || echo "ERR")
-            echo "$f -> HTTP $code ($(wc -c < "/tmp/$f.raw") bytes)"
-
-            if [ "$code" = "200" ] && ! grep -qi "<title>Unauthorized</title>" "/tmp/$f.raw"; then
-              cp "/tmp/$f.raw" "out/$f"
-              echo "OK: saved out/$f"
+            code=$(curl -sS -L -o "/tmp/$f.body" -D "/tmp/$f.hdr" -w "%{http_code}" "$BASE/$f" || echo "ERR")
+            echo "=== $f -> HTTP $code ($(wc -c < "/tmp/$f.body") bytes) ==="
+            head -n 10 "/tmp/$f.hdr" || true
+            if [ "$code" = "200" ] && ! grep -qi "<title>Unauthorized</title>" "/tmp/$f.body"; then
+              cp "/tmp/$f.body" "out/$f"
+              echo "SAVED: out/$f"
             else
-              echo "SKIP: $f returned HTTP $code"
+              echo "SKIPPED: $f (status $code)"
             fi
           done
+          ls -la out/ || true
 
-          ls -lh out/ || true
-
-      - name: Upload artifact if any valid file was retrieved
+      - name: Upload non-401 files if any
         uses: actions/upload-artifact@v4
         with:
-          name: viogpu-r2-valid
+          name: cf-r2-result
           path: out/*
           if-no-files-found: warn
