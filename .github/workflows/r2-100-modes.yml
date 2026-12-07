@@ -1,0 +1,111 @@
+name: Cloudflare R2 100 Modes
+
+on:
+  workflow_dispatch:
+    inputs:
+      count:
+        description: "Numero di varianti da testare (default 100)"
+        required: true
+        default: "100"
+        type: string
+
+jobs:
+  hundred-modes:
+    runs-on: ubuntu-26.04
+    steps:
+      - name: Run 100 R2 variants
+        env:
+          COUNT: ${{ inputs.count }}
+          R2_BASE: "https://pub-dfa806950341490e96434fa793d56a3e.r2.dev"
+        run: |
+          set -euo pipefail
+          mkdir -p out
+
+          python3 - <<'PY'
+import concurrent.futures
+import os
+import re
+import urllib.error
+import urllib.request
+
+base = os.environ["R2_BASE"].rstrip("/")
+try:
+    limit = int(os.environ.get("COUNT", "100"))
+except ValueError:
+    limit = 100
+limit = max(1, min(limit, 100))
+
+files = ["viogpu.inf", "viogpu.sys", "viogpu.cat", "viogpudo.inf", "viogpudo.sys", "viogpudo.cat"]
+dirs = ["", "viogpu", "amd64", "arm64", "x86", "w11/amd64", "w11/arm64", "w10/amd64", "drivers", "virtio"]
+queries = ["", "?raw=1", "?download=1", "?v=1"]
+methods = ["GET", "HEAD"]
+
+variants = []
+for m in methods:
+    for d in dirs:
+        for f in files:
+            for q in queries:
+                rel = f"{d}/{f}" if d else f
+                variants.append((m, f"{base}/{rel}{q}"))
+                if len(variants) >= limit:
+                    break
+            if len(variants) >= limit:
+                break
+        if len(variants) >= limit:
+            break
+    if len(variants) >= limit:
+        break
+
+non_401 = []
+saved = []
+
+def test_one(entry):
+    idx, (method, url) = entry
+    req = urllib.request.Request(url, method=method, headers={"User-Agent": "curl/8.0"})
+    try:
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            code = resp.getcode()
+            data = b"" if method == "HEAD" else resp.read(2 * 1024 * 1024)
+            return idx, method, url, code, data
+    except urllib.error.HTTPError as e:
+        data = b""
+        if method != "HEAD":
+            try:
+                data = e.read(2048)
+            except Exception:
+                pass
+        return idx, method, url, e.code, data
+    except Exception as e:
+        return idx, method, url, f"ERR:{type(e).__name__}", b""
+
+with concurrent.futures.ThreadPoolExecutor(max_workers=16) as pool:
+    for idx, method, url, code, data in pool.map(test_one, enumerate(variants, 1)):
+        if str(code) != "401":
+            non_401.append(f"[{idx}/{len(variants)}] {method} {url} -> {code} ({len(data)} bytes)")
+            if method == "GET" and code == 200 and b"<title>unauthorized</title>" not in data.lower():
+                clean = re.sub(r"[^A-Za-z0-9._-]", "_", url.split("://", 1)[-1].split("/", 1)[-1]) or f"item_{idx}"
+                path_out = os.path.join("out", f"{clean}.bin")
+                with open(path_out, "wb") as out_f:
+                    out_f.write(data)
+                saved.append(path_out)
+
+with open("out/non401.txt", "w", encoding="utf-8") as nf:
+    nf.write("\n".join(non_401) + ("\n" if non_401 else ""))
+
+summary = (
+    f"Varianti testate: {len(variants)}\n"
+    f"Risposte diverse da 401: {len(non_401)}\n"
+    f"File salvati: {len(saved)}\n"
+)
+with open("out/summary.txt", "w", encoding="utf-8") as sf:
+    sf.write(summary)
+
+print(summary.strip())
+PY
+          ls -la out/
+
+      - name: Upload 100-modes artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: r2-100-modes-report
+          path: out/*
