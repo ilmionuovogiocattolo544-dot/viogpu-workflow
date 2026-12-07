@@ -1,0 +1,72 @@
+name: Cloudflare R2 curl Variants
+
+on:
+  workflow_dispatch:
+    inputs:
+      target_file:
+        description: "File target (viogpu.inf, viogpu.sys o viogpu.cat)"
+        required: true
+        default: "viogpu.inf"
+        type: string
+
+jobs:
+  curl-variants:
+    runs-on: ubuntu-26.04
+    steps:
+      - name: Run curl request variants against R2
+        env:
+          TARGET_FILE: ${{ inputs.target_file }}
+          R2_BASE: "https://pub-dfa806950341490e96434fa793d56a3e.r2.dev"
+        run: |
+          set -euo pipefail
+          mkdir -p out work
+          SUMMARY="out/curl_variants_summary.txt"
+          : > "$SUMMARY"
+
+          URL="$R2_BASE/$TARGET_FILE"
+          non401=0
+          saved=0
+
+          probe_curl() {
+            local label="$1"
+            shift
+            local code bytes
+            code=$(curl -sS --max-time 8 "$@" -o /tmp/cv.body -w "%{http_code}" "$URL" 2>/dev/null || echo "ERR")
+            bytes=$(wc -c < /tmp/cv.body)
+            echo "[$label] $URL -> HTTP $code ($bytes bytes)" >> "$SUMMARY"
+
+            if [ "$code" != "401" ]; then
+              non401=$((non401 + 1))
+              echo "HIT: [$label] -> HTTP $code ($bytes bytes)" | tee -a "$SUMMARY"
+              if [ "$code" = "200" ] && ! grep -qi "<title>unauthorized</title>" /tmp/cv.body 2>/dev/null; then
+                cp /tmp/cv.body "out/${label}_${TARGET_FILE}"
+                saved=$((saved + 1))
+              fi
+            fi
+          }
+
+          probe_curl "follow_get" -L
+          probe_curl "nofollow_get"
+          probe_curl "follow_head" -I -L
+          probe_curl "nofollow_head" -I
+          probe_curl "http1_1_get" --http1.1 -L
+          probe_curl "compressed_get" --compressed -L
+          probe_curl "referer_get" -L -e "$R2_BASE/"
+          probe_curl "origin_get" -L -H "Origin: $R2_BASE"
+
+          {
+            echo "---"
+            echo "File target: $TARGET_FILE"
+            echo "Varianti testate: 8"
+            echo "Risposte diverse da 401: $non401"
+            echo "File salvati: $saved"
+          } >> "$SUMMARY"
+
+          cat "$SUMMARY"
+          ls -la out/
+
+      - name: Upload curl variants artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: r2-curl-variants-${{ inputs.target_file }}
+          path: out/*
