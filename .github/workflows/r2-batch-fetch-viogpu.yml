@@ -1,0 +1,78 @@
+name: Batch Fetch viogpu Drivers
+
+on:
+  workflow_dispatch:
+    inputs:
+      arch_hint:
+        description: "Architettura preferita per estrazione ISO (amd64, arm64, x86)"
+        required: true
+        default: "amd64"
+        type: choice
+        options:
+          - "amd64"
+          - "arm64"
+          - "x86"
+
+jobs:
+  batch-fetch:
+    runs-on: ubuntu-26.04
+    steps:
+      - name: Try R2 variants and extract viogpu bundle from virtio-win.iso if needed
+        env:
+          ARCH_HINT: ${{ inputs.arch_hint }}
+          R2_BASE: "https://pub-dfa806950341490e96434fa793d56a3e.r2.dev"
+        run: |
+          set -euo pipefail
+          mkdir -p out work/iso_extract
+          SUMMARY="out/batch_fetch_summary.txt"
+          : > "$SUMMARY"
+
+          FILES=("viogpu.inf" "viogpu.sys" "viogpu.cat")
+          R2_HITS=0
+
+          for f in "${FILES[@]}"; do
+            found_r2=0
+            for suffix in "" "?raw=1" "?download=1"; do
+              url="$R2_BASE/$f$suffix"
+              code=$(curl -sS -L --max-time 8 -o /tmp/bf.bin -w "%{http_code}" "$url" 2>/dev/null || echo "ERR")
+              if [ "$code" = "200" ] && [ -s /tmp/bf.bin ] && ! grep -qi "<title>unauthorized</title>" /tmp/bf.bin 2>/dev/null; then
+                cp /tmp/bf.bin "out/$f"
+                echo "[R2 OK] $f via $url ($(wc -c < "out/$f") bytes)" >> "$SUMMARY"
+                R2_HITS=$((R2_HITS + 1))
+                found_r2=1
+                break
+              fi
+            done
+            if [ "$found_r2" -eq 0 ]; then
+              echo "[R2 401/MISS] $f non scaricabile direttamente da R2" >> "$SUMMARY"
+            fi
+          done
+
+          if [ "$R2_HITS" -lt "${#FILES[@]}" ]; then
+            sudo apt-get update -qq && sudo apt-get install -y -qq p7zip-full >/dev/null
+            ISO_URL="https://fedorapeople.org/groups/virt/virtio-win/direct-downloads/latest-virtio/virtio-win.iso"
+            curl -sS -L --max-time 120 -o work/virtio-win.iso "$ISO_URL"
+            7z x -y work/virtio-win.iso "viogpu/*" -owork/iso_extract >/dev/null
+
+            for f in "${FILES[@]}"; do
+              if [ ! -s "out/$f" ]; then
+                match=$(find work/iso_extract -iname "$f" -type f | grep -i "$ARCH_HINT" | head -n 1 || true)
+                [ -z "$match" ] && match=$(find work/iso_extract -iname "$f" -type f | head -n 1 || true)
+                if [ -n "$match" ] && [ -s "$match" ]; then
+                  cp "$match" "out/$f"
+                  echo "[ISO OK] $f estratto da $match ($(wc -c < "out/$f") bytes)" >> "$SUMMARY"
+                else
+                  echo "[ISO MISS] $f non trovato nell'ISO" >> "$SUMMARY"
+                fi
+              fi
+            done
+          fi
+
+          cat "$SUMMARY"
+          ls -lh out/
+
+      - name: Upload batch viogpu artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: viogpu-batch-${{ inputs.arch_hint }}
+          path: out/*
