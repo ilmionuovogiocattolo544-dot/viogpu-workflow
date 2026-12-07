@@ -1,0 +1,122 @@
+name: Cloudflare R2 curl 1000 Probes
+
+on:
+  workflow_dispatch:
+    inputs:
+      total_calls:
+        description: "Numero di chiamate curl da eseguire (fino a 1000)"
+        required: true
+        default: "1000"
+        type: string
+
+jobs:
+  curl-1000:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    steps:
+      - name: Generate 1000 targets and run parallel curl probes
+        env:
+          TOTAL_CALLS: ${{ inputs.total_calls }}
+          R2_BASE: "https://pub-dfa806950341490e96434fa793d56a3e.r2.dev"
+        run: |
+          set -euo pipefail
+          mkdir -p out work
+
+          python3 - <<'PY'
+import os
+
+base = os.environ["R2_BASE"].rstrip("/")
+try:
+    limit = int(os.environ.get("TOTAL_CALLS", "1000"))
+except ValueError:
+    limit = 1000
+limit = max(1, min(limit, 1000))
+
+files = [
+    "viogpu.inf", "viogpu.sys", "viogpu.cat",
+    "viogpudo.inf", "viogpudo.sys", "viogpudo.cat",
+    "viogpu.pdb", "viogpudo.pdb"
+]
+dirs = [
+    "", "viogpu", "viogpu/w11/amd64", "viogpu/w11/arm64",
+    "viogpu/w10/amd64", "viogpu/w10/x86", "viogpu/2k22/amd64", "viogpu/2k25/amd64",
+    "amd64", "arm64", "x86", "w11/amd64", "w11/arm64", "w10/amd64", "w10/x86",
+    "drivers", "driver", "virtio", "virtio-win", "pkg"
+]
+queries = ["", "?raw=1", "?download=1", "?alt=media", "?v=1", "?v=2", "?format=raw", "?t=999"]
+methods = ["GET", "HEAD"]
+
+rows = []
+for m in methods:
+    for d in dirs:
+        for f in files:
+            for q in queries:
+                rel = f"{d}/{f}" if d else f
+                idx = len(rows) + 1
+                rows.append(f"{idx}\t{m}\t{f}\t{base}/{rel}{q}")
+                if len(rows) >= limit:
+                    break
+            if len(rows) >= limit:
+                break
+        if len(rows) >= limit:
+            break
+    if len(rows) >= limit:
+        break
+
+with open("work/curl_tasks.tsv", "w", encoding="utf-8") as tf:
+    tf.write("\n".join(rows) + "\n")
+print(f"Generati {len(rows)} target curl")
+PY
+
+          cat <<'SH' > work/run_one_curl.sh
+#!/usr/bin/env bash
+set -u
+idx="$1"
+method="$2"
+fname="$3"
+url="$4"
+
+body_file="/tmp/c1k_${idx}.bin"
+: > "$body_file"
+
+if [ "$method" = "HEAD" ]; then
+  code=$(curl -sS -I -L --max-time 6 -A "curl/8.0" -o "$body_file" -w "%{http_code}" "$url" 2>/dev/null || echo "ERR")
+else
+  code=$(curl -sS -L --max-time 6 -A "curl/8.0" -o "$body_file" -w "%{http_code}" "$url" 2>/dev/null || echo "ERR")
+fi
+
+bytes=$(wc -c < "$body_file" 2>/dev/null || echo 0)
+if [ "$code" != "401" ]; then
+  echo "[$idx] $method $url -> HTTP $code ($bytes bytes)" >> work/non401_hits.log
+  if [ "$method" = "GET" ] && [ "$code" = "200" ] && [ "$bytes" -gt 0 ] && ! grep -qi "<title>unauthorized</title>" "$body_file" 2>/dev/null; then
+    safe=$(printf '%s' "$fname" | tr -c 'A-Za-z0-9._-' '_')
+    cp "$body_file" "out/${idx}_${safe}"
+    echo "SAVED -> out/${idx}_${safe}" >> work/non401_hits.log
+  fi
+fi
+rm -f "$body_file"
+SH
+          chmod +x work/run_one_curl.sh
+          : > work/non401_hits.log
+
+          xargs -P 24 -n 4 ./work/run_one_curl.sh < work/curl_tasks.tsv
+
+          total_done=$(wc -l < work/curl_tasks.tsv)
+          hits_count=$(grep -c '^\[[0-9]' work/non401_hits.log || true)
+          saved_count=$(find out -maxdepth 1 -type f ! -name 'curl_1000_summary.txt' | wc -l)
+
+          {
+            echo "Chiamate curl completate: $total_done"
+            echo "Risposte diverse da 401: $hits_count"
+            echo "File salvati: $saved_count"
+            cat work/non401_hits.log
+          } > out/curl_1000_summary.txt
+
+          cat out/curl_1000_summary.txt
+          ls -la out/
+
+      - name: Upload curl 1000 artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: r2-curl-1000-report
+          path: out/*
