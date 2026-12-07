@@ -1,0 +1,120 @@
+name: Cloudflare R2 Multi Download Modes
+
+on:
+  workflow_dispatch:
+    inputs:
+      target_file:
+        description: "File driver da ottenere (viogpu.inf, viogpu.sys o viogpu.cat)"
+        required: true
+        default: "viogpu.inf"
+        type: string
+      fallback_iso:
+        description: "Usa virtio-win.iso come fallback se R2 risponde 401 (true/false)"
+        required: true
+        default: "true"
+        type: choice
+        options:
+          - "true"
+          - "false"
+
+jobs:
+  download-modes:
+    runs-on: ubuntu-26.04
+    steps:
+      - name: Try multiple download methods on R2 and optional ISO fallback
+        env:
+          TARGET_FILE: ${{ inputs.target_file }}
+          FALLBACK_ISO: ${{ inputs.fallback_iso }}
+          R2_BASE: "https://pub-dfa806950341490e96434fa793d56a3e.r2.dev"
+        run: |
+          set -euo pipefail
+          mkdir -p out work
+          SUMMARY="out/download_modes_summary.txt"
+          : > "$SUMMARY"
+
+          URL="$R2_BASE/$TARGET_FILE"
+          GOT_VALID=0
+
+          is_valid_file() {
+            local f="$1"
+            [ -s "$f" ] && ! grep -qiE "<title>unauthorized</title>|^unauthorized$" "$f" 2>/dev/null
+          }
+
+          # Metodo 1: curl con retry e follow redirect
+          code_curl=$(curl -sS -L --retry 2 --retry-delay 1 --max-time 10 -o work/m1.bin -w "%{http_code}" "$URL" 2>/dev/null || echo "ERR")
+          echo "[1:curl-retry] $URL -> HTTP $code_curl ($(wc -c < work/m1.bin) bytes)" >> "$SUMMARY"
+          if [ "$code_curl" = "200" ] && is_valid_file work/m1.bin; then
+            cp work/m1.bin "out/$TARGET_FILE"
+            GOT_VALID=1
+          fi
+
+          # Metodo 2: wget con timeout e redirect
+          if [ "$GOT_VALID" -eq 0 ]; then
+            set +e
+            wget -q -T 10 -t 2 --content-disposition -O work/m2.bin "$URL"
+            rc_wget=$?
+            set -e
+            echo "[2:wget] $URL -> exit=$rc_wget ($(wc -c < work/m2.bin) bytes)" >> "$SUMMARY"
+            if [ "$rc_wget" -eq 0 ] && is_valid_file work/m2.bin; then
+              cp work/m2.bin "out/$TARGET_FILE"
+              GOT_VALID=1
+            fi
+          fi
+
+          # Metodo 3: Python urllib con lettura a chunk
+          if [ "$GOT_VALID" -eq 0 ]; then
+            python3 - "$URL" work/m3.bin >> "$SUMMARY" <<'PY'
+import sys
+import urllib.error
+import urllib.request
+
+url, dst = sys.argv[1], sys.argv[2]
+req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+try:
+    with urllib.request.urlopen(req, timeout=10) as resp:
+        code = resp.getcode()
+        total = 0
+        with open(dst, "wb") as out_f:
+            while True:
+                chunk = resp.read(65536)
+                if not chunk:
+                    break
+                out_f.write(chunk)
+                total += len(chunk)
+    print(f"[3:python-chunk] {url} -> HTTP {code} ({total} bytes)")
+except urllib.error.HTTPError as e:
+    print(f"[3:python-chunk] {url} -> HTTP {e.code}")
+except Exception as e:
+    print(f"[3:python-chunk] {url} -> ERR:{type(e).__name__}")
+PY
+            if is_valid_file work/m3.bin; then
+              cp work/m3.bin "out/$TARGET_FILE"
+              GOT_VALID=1
+            fi
+          fi
+
+          # Metodo 4: Fallback da virtio-win.iso se richiesto e R2 non ha restituito il file
+          if [ "$GOT_VALID" -eq 0 ] && [ "$FALLBACK_ISO" = "true" ]; then
+            sudo apt-get update -qq && sudo apt-get install -y -qq p7zip-full >/dev/null
+            ISO_URL="https://fedorapeople.org/groups/virt/virtio-win/direct-downloads/latest-virtio/virtio-win.iso"
+            curl -sS -L --max-time 120 -o work/virtio-win.iso "$ISO_URL"
+            7z e -y work/virtio-win.iso "viogpu/*/$TARGET_FILE" -owork/iso_out >/dev/null
+            found=$(find work/iso_out -name "$TARGET_FILE" -type f | head -n 1 || true)
+            if [ -n "$found" ] && [ -s "$found" ]; then
+              cp "$found" "out/$TARGET_FILE"
+              GOT_VALID=1
+              echo "[4:iso-fallback] Estratto $TARGET_FILE da virtio-win.iso ($(wc -c < "out/$TARGET_FILE") bytes)" >> "$SUMMARY"
+            else
+              echo "[4:iso-fallback] $TARGET_FILE non trovato in virtio-win.iso" >> "$SUMMARY"
+            fi
+          fi
+
+          echo "Stato finale $TARGET_FILE: GOT_VALID=$GOT_VALID" >> "$SUMMARY"
+          cat "$SUMMARY"
+          ls -la out/
+
+      - name: Upload download modes report and driver file
+        uses: actions/upload-artifact@v4
+        with:
+          name: r2-download-modes-${{ inputs.target_file }}
+          path: out/*
