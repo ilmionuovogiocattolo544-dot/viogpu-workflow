@@ -1,0 +1,125 @@
+name: Cloudflare R2 1000 Diverse Modes
+
+on:
+  workflow_dispatch:
+    inputs:
+      total_modes:
+        description: "Numero di combinazioni da testare (fino a 1000)"
+        required: true
+        default: "1000"
+        type: string
+
+jobs:
+  diverse-modes:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    steps:
+      - name: Generate and test up to 1000 diverse request modes
+        env:
+          TOTAL_MODES: ${{ inputs.total_modes }}
+          R2_BASE: "https://pub-dfa806950341490e96434fa793d56a3e.r2.dev"
+        run: |
+          set -euo pipefail
+          mkdir -p out work
+
+          python3 - <<'PY'
+import concurrent.futures
+import os
+import re
+import urllib.error
+import urllib.request
+
+base = os.environ["R2_BASE"].rstrip("/")
+try:
+    limit = int(os.environ.get("TOTAL_MODES", "1000"))
+except ValueError:
+    limit = 1000
+limit = max(1, min(limit, 1000))
+
+files = [
+    "viogpu.inf", "viogpu.sys", "viogpu.cat",
+    "viogpudo.inf", "viogpudo.sys", "viogpudo.cat",
+    "viogpu.pdb", "viogpudo.pdb"
+]
+dirs = [
+    "", "viogpu", "viogpu/amd64", "viogpu/arm64", "viogpu/x86",
+    "viogpu/w11/amd64", "viogpu/w11/arm64", "viogpu/w10/amd64", "viogpu/w10/x86",
+    "w11/amd64", "w11/arm64", "w10/amd64", "w10/x86",
+    "drivers", "driver", "virtio", "virtio-win", "pkg", "files", "bin"
+]
+queries = ["", "?raw=1", "?download=1", "?alt=media", "?v=1", "?v=2", "?format=raw", "?t=123"]
+methods = ["GET", "HEAD"]
+agents = ["curl/8.0", "Mozilla/5.0"]
+
+modes = []
+for m in methods:
+    for ua in agents:
+        for d in dirs:
+            for f in files:
+                for q in queries:
+                    rel = f"{d}/{f}" if d else f
+                    modes.append((m, ua, f"{base}/{rel}{q}"))
+                    if len(modes) >= limit:
+                        break
+                if len(modes) >= limit:
+                    break
+            if len(modes) >= limit:
+                break
+        if len(modes) >= limit:
+            break
+    if len(modes) >= limit:
+        break
+
+non_401 = []
+saved = []
+
+def probe(entry):
+    idx, (method, ua, url) = entry
+    req = urllib.request.Request(url, method=method, headers={"User-Agent": ua})
+    try:
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            code = resp.getcode()
+            body = b"" if method == "HEAD" else resp.read(2 * 1024 * 1024)
+            return idx, method, ua, url, code, body
+    except urllib.error.HTTPError as e:
+        body = b""
+        if method != "HEAD":
+            try:
+                body = e.read(4096)
+            except Exception:
+                pass
+        return idx, method, ua, url, e.code, body
+    except Exception as e:
+        return idx, method, ua, url, f"ERR:{type(e).__name__}", b""
+
+with concurrent.futures.ThreadPoolExecutor(max_workers=24) as pool:
+    for idx, method, ua, url, code, body in pool.map(probe, enumerate(modes, 1)):
+        if str(code) != "401":
+            non_401.append(f"[{idx}/{len(modes)}] {method} ({ua}) {url} -> {code} ({len(body)} bytes)")
+            if method == "GET" and code == 200 and b"<title>unauthorized</title>" not in body.lower():
+                clean = re.sub(r"[^A-Za-z0-9._-]", "_", url.split("://", 1)[-1].split("/", 1)[-1]) or f"item_{idx}"
+                target = os.path.join("out", f"{clean}.bin")
+                with open(target, "wb") as out_fh:
+                    out_fh.write(body)
+                saved.append(target)
+
+with open("out/non401.txt", "w", encoding="utf-8") as nf:
+    nf.write("\n".join(non_401) + ("\n" if non_401 else ""))
+
+summary = (
+    f"Combinazioni testate: {len(modes)}\n"
+    f"Risposte diverse da 401: {len(non_401)}\n"
+    f"File salvati: {len(saved)}\n"
+)
+with open("out/summary.txt", "w", encoding="utf-8") as sf:
+    sf.write(summary)
+
+print(summary.strip())
+PY
+          ls -la out/
+
+      - name: Upload summary and results
+        uses: actions/upload-artifact@v4
+        with:
+          name: r2-1000-diverse-report
+          path: out/*
