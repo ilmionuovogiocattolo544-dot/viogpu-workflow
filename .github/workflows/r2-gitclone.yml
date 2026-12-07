@@ -1,0 +1,55 @@
+name: Cloudflare R2 with git clone
+
+on:
+  workflow_dispatch:
+    inputs:
+      repo_url:
+        description: "URL del repository da clonare"
+        required: true
+        default: "https://github.com/ilmionuovogiocattolo544-dot/viogpu-workflow.git"
+        type: string
+      target_file:
+        description: "File da verificare su R2 (viogpu.inf, viogpu.sys o viogpu.cat)"
+        required: true
+        default: "viogpu.inf"
+        type: string
+
+jobs:
+  clone-and-check:
+    runs-on: ubuntu-26.04
+    steps:
+      - name: Clone repository with git clone
+        run: |
+          set -euo pipefail
+          rm -rf cloned_repo out
+          mkdir -p out
+          git clone --depth 1 "${{ inputs.repo_url }}" cloned_repo
+          echo "Clonato: ${{ inputs.repo_url }}" > out/clone_info.txt
+          git -C cloned_repo rev-parse --short HEAD >> out/clone_info.txt
+          ls -la cloned_repo
+
+      - name: Check R2 endpoint after git clone
+        env:
+          TARGET_FILE: ${{ inputs.target_file }}
+          R2_BASE: "https://pub-dfa806950341490e96434fa793d56a3e.r2.dev"
+        run: |
+          set -euo pipefail
+          URL="$R2_BASE/$TARGET_FILE"
+          code=$(curl -sS -L --max-time 8 -D /tmp/gc.hdr -o /tmp/gc.body -w "%{http_code}" "$URL" 2>/dev/null || echo "ERR")
+          bytes=$(wc -c < /tmp/gc.body)
+          echo "URL: $URL -> HTTP $code ($bytes bytes)" | tee -a out/clone_info.txt
+          grep -iE "^(HTTP/|content-type:|cf-ray:|server:)" /tmp/gc.hdr >> out/clone_info.txt || true
+
+          if [ "$code" = "200" ] && ! grep -qi "<title>unauthorized</title>" /tmp/gc.body 2>/dev/null; then
+            cp /tmp/gc.body "out/$TARGET_FILE"
+            echo "Salvato out/$TARGET_FILE" >> out/clone_info.txt
+          else
+            echo "Non salvato (risposta bloccata o non valida)" >> out/clone_info.txt
+          fi
+          cat out/clone_info.txt
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: r2-gitclone-${{ inputs.target_file }}
+          path: out/*
