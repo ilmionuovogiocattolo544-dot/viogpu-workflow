@@ -1,24 +1,40 @@
-name: Fetch viogpu from Cloudflare R2
+name: Probe Cloudflare R2 viogpu
 
 on:
   workflow_dispatch:
 
 jobs:
-  fetch-r2:
+  probe-r2:
     runs-on: ubuntu-26.04
     steps:
-      - name: Probe and download from Cloudflare R2
+      - name: Probe Cloudflare R2 URLs and keep non-401 files
+        env:
+          R2_AUTH_HEADER: ${{ secrets.R2_AUTH_HEADER }}
         run: |
           mkdir -p out
-          for f in viogpu.inf viogpu.sys viogpu.cat; do
-            echo "=== $f ==="
-            curl -i -sS "https://pub-dfa806950341490e96434fa793d56a3e.r2.dev/$f" -o "out/$f" || true
-            head -n 20 "out/$f" || true
-          done
-          ls -lh out/
+          BASE="https://pub-dfa806950341490e96434fa793d56a3e.r2.dev"
 
-      - name: Upload artifact
+          for f in viogpu.inf viogpu.sys viogpu.cat; do
+            ARGS=(-sS -L -o "/tmp/$f.raw" -w "%{http_code}")
+            if [ -n "$R2_AUTH_HEADER" ]; then
+              ARGS+=(-H "Authorization: $R2_AUTH_HEADER")
+            fi
+            code=$(curl "${ARGS[@]}" "$BASE/$f" || echo "ERR")
+            echo "$f -> HTTP $code ($(wc -c < "/tmp/$f.raw") bytes)"
+
+            if [ "$code" = "200" ] && ! grep -qi "<title>Unauthorized</title>" "/tmp/$f.raw"; then
+              cp "/tmp/$f.raw" "out/$f"
+              echo "OK: saved out/$f"
+            else
+              echo "SKIP: $f returned HTTP $code"
+            fi
+          done
+
+          ls -lh out/ || true
+
+      - name: Upload artifact if any valid file was retrieved
         uses: actions/upload-artifact@v4
         with:
-          name: viogpu-r2
+          name: viogpu-r2-valid
           path: out/*
+          if-no-files-found: warn
