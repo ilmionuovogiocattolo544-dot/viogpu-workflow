@@ -1,0 +1,57 @@
+name: Cloudflare GitHub Actions Toolkit
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "Modalita (probe oppure r2-s3-get)"
+        required: true
+        default: "probe"
+        type: choice
+        options:
+          - probe
+          - r2-s3-get
+      object_key:
+        description: "Nome oggetto (es. viogpu.inf)"
+        required: true
+        default: "viogpu.inf"
+        type: string
+
+jobs:
+  cf-action:
+    runs-on: ubuntu-26.04
+    steps:
+      - name: Probe public R2 endpoint headers and status
+        if: inputs.mode == 'probe'
+        run: |
+          mkdir -p out
+          URL="https://pub-dfa806950341490e96434fa793d56a3e.r2.dev/${{ inputs.object_key }}"
+          code=$(curl -sS -L -D /tmp/hdr.txt -o /tmp/body.bin -w "%{http_code}" "$URL" || echo "ERR")
+          echo "URL: $URL -> HTTP $code ($(wc -c < /tmp/body.bin) bytes)"
+          grep -iE "^(HTTP/|content-type:|cf-ray:|server:)" /tmp/hdr.txt || true
+          if [ "$code" = "200" ] && ! grep -qi "<title>Unauthorized</title>" /tmp/body.bin; then
+            cp /tmp/body.bin "out/${{ inputs.object_key }}"
+            echo "Saved valid file to out/${{ inputs.object_key }}"
+          else
+            echo "Not saved (HTTP $code or Unauthorized HTML)"
+          fi
+
+      - name: Download from authenticated R2 bucket via S3 API
+        if: inputs.mode == 'r2-s3-get'
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION: auto
+          R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+          R2_BUCKET: ${{ secrets.R2_BUCKET }}
+        run: |
+          mkdir -p out
+          aws s3 cp "s3://$R2_BUCKET/${{ inputs.object_key }}" "out/${{ inputs.object_key }}" --endpoint-url "$R2_ENDPOINT"
+          ls -lh out/
+
+      - name: Upload artifact if present
+        uses: actions/upload-artifact@v4
+        with:
+          name: cf-${{ inputs.mode }}-${{ inputs.object_key }}
+          path: out/*
+          if-no-files-found: warn
