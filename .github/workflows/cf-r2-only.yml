@@ -1,0 +1,41 @@
+name: Cloudflare R2 Only Check
+
+on:
+  workflow_dispatch:
+
+jobs:
+  cf-r2:
+    runs-on: ubuntu-26.04
+    steps:
+      - name: Test Cloudflare R2 endpoints and filter real files
+        env:
+          R2_BEARER: ${{ secrets.R2_BEARER }}
+          R2_CUSTOM_HEADER_NAME: ${{ secrets.R2_CUSTOM_HEADER_NAME }}
+          R2_CUSTOM_HEADER_VAL: ${{ secrets.R2_CUSTOM_HEADER_VAL }}
+        run: |
+          mkdir -p out valid
+          BASE="https://pub-dfa806950341490e96434fa793d56a3e.r2.dev"
+
+          for f in viogpu.inf viogpu.sys viogpu.cat; do
+            for path in "$f" "viogpu/$f" "w11/amd64/$f" "viogpu/w11/amd64/$f"; do
+              tag="${f}__${path//\//_}"
+              ARGS=(-sS -L -o "out/$tag" -w "%{http_code}")
+              if [ -n "$R2_BEARER" ]; then
+                ARGS+=(-H "Authorization: Bearer $R2_BEARER")
+              fi
+              if [ -n "$R2_CUSTOM_HEADER_NAME" ] && [ -n "$R2_CUSTOM_HEADER_VAL" ]; then
+                ARGS+=(-H "$R2_CUSTOM_HEADER_NAME: $R2_CUSTOM_HEADER_VAL")
+              fi
+
+              code=$(curl "${ARGS[@]}" "$BASE/$path" || echo "ERR")
+              echo "$BASE/$path -> HTTP $code ($(wc -c < "out/$tag") bytes)"
+
+              if [ "$code" = "200" ] && ! grep -qi "Unauthorized" "out/$tag"; then
+                cp "out/$tag" "valid/$f"
+                echo "SAVED VALID: valid/$f"
+                break
+              fi
+            done
+          done
+
+          ls -lh out/ valid/
