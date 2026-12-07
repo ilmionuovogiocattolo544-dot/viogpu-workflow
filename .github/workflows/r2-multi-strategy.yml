@@ -1,0 +1,84 @@
+name: Cloudflare R2 Multi-Strategy Check
+
+on:
+  workflow_dispatch:
+    inputs:
+      base_url:
+        description: "Endpoint Cloudflare R2"
+        required: true
+        default: "https://pub-dfa806950341490e96434fa793d56a3e.r2.dev"
+        type: string
+
+jobs:
+  multi-strategy:
+    runs-on: ubuntu-26.04
+    steps:
+      - name: Run multiple check strategies against R2 endpoint
+        env:
+          BASE_URL: ${{ inputs.base_url }}
+        run: |
+          set -euo pipefail
+          mkdir -p out work
+          REPORT="out/multi_strategy_report.txt"
+          : > "$REPORT"
+
+          echo "=== Strategia 1: Risoluzione host e tempi HTTP/TLS ===" >> "$REPORT"
+          curl -sS -L -o /tmp/s1.body -w "http_code=%{http_code} namelookup=%{time_namelookup}s connect=%{time_connect}s total=%{time_total}s size=%{size_download}\n" \
+            "$BASE_URL/viogpu.inf" >> "$REPORT" 2>&1 || true
+
+          echo "=== Strategia 2: Controllo firme HTML 401/Unauthorized ===" >> "$REPORT"
+          for f in viogpu.inf viogpu.sys viogpu.cat; do
+            code=$(curl -sS -L --max-time 8 -o /tmp/s2.body -w "%{http_code}" "$BASE_URL/$f" 2>/dev/null || echo "ERR")
+            if grep -qiE "unauthorized|<title>unauthorized</title>" /tmp/s2.body 2>/dev/null; then
+              tag="HTML_401_PAGE"
+            else
+              tag="NON_HTML_401_PAGE"
+            fi
+            echo "$f -> HTTP $code ($tag, $(wc -c < /tmp/s2.body) bytes)" >> "$REPORT"
+            if [ "$code" = "200" ] && [ "$tag" = "NON_HTML_401_PAGE" ]; then
+              cp /tmp/s2.body "out/$f"
+            fi
+          done
+
+          echo "=== Strategia 3: Campione varianti percorso e query ===" >> "$REPORT"
+          python3 - "$BASE_URL" >> "$REPORT" <<'PY'
+import sys
+import urllib.error
+import urllib.request
+
+base = sys.argv[1].rstrip("/")
+candidates = [
+    f"{base}/viogpu.inf",
+    f"{base}/viogpu/viogpu.inf",
+    f"{base}/amd64/viogpu.inf",
+    f"{base}/arm64/viogpu.inf",
+    f"{base}/viogpu.inf?download=1",
+    f"{base}/viogpu.sys?download=1",
+    f"{base}/viogpu.cat?download=1",
+]
+other_codes = []
+for u in candidates:
+    try:
+        req = urllib.request.Request(u, method="GET", headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req, timeout=6) as r:
+            c = r.getcode()
+    except urllib.error.HTTPError as e:
+        c = e.code
+    except Exception as e:
+        c = f"ERR:{type(e).__name__}"
+    if str(c) != "401":
+        other_codes.append(f"{u} -> {c}")
+
+print(f"Campioni controllati: {len(candidates)} | Diversi da 401: {len(other_codes)}")
+for item in other_codes:
+    print(" ", item)
+PY
+
+          cat "$REPORT"
+          ls -la out/
+
+      - name: Upload multi-strategy report and any valid files
+        uses: actions/upload-artifact@v4
+        with:
+          name: r2-multi-strategy
+          path: out/*
