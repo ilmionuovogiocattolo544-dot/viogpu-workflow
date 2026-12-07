@@ -1,0 +1,108 @@
+name: Cloudflare R2 Alt Variants Scan
+
+on:
+  workflow_dispatch:
+    inputs:
+      max_items:
+        description: "Numero massimo di varianti da testare (default 120)"
+        required: true
+        default: "120"
+        type: string
+
+jobs:
+  alt-variants:
+    runs-on: ubuntu-26.04
+    steps:
+      - name: Scan alternative file names, folders, and HTTP methods on R2
+        env:
+          MAX_ITEMS: ${{ inputs.max_items }}
+          R2_BASE: "https://pub-dfa806950341490e96434fa793d56a3e.r2.dev"
+        run: |
+          set -euo pipefail
+          mkdir -p out
+
+          python3 - <<'PY'
+import os
+import re
+import urllib.error
+import urllib.request
+
+base = os.environ["R2_BASE"].rstrip("/")
+try:
+    limit = int(os.environ.get("MAX_ITEMS", "120"))
+except ValueError:
+    limit = 120
+limit = max(1, min(limit, 500))
+
+names = [
+    "viogpu.inf", "viogpu.sys", "viogpu.cat",
+    "viogpudo.inf", "viogpudo.sys", "viogpudo.cat",
+    "VIOGPU.INF", "VIOGPU.SYS", "VIOGPU.CAT",
+    "viogpu.inf.txt", "viogpu.sys.bin", "viogpu.cat.bin"
+]
+prefixes = ["", "viogpu", "drivers", "driver", "virtio", "amd64", "arm64", "x86"]
+methods = ["GET", "HEAD"]
+
+variants = []
+for m in methods:
+    for p in prefixes:
+        for n in names:
+            rel = f"{p}/{n}" if p else n
+            variants.append((m, n, f"{base}/{rel}"))
+            if len(variants) >= limit:
+                break
+        if len(variants) >= limit:
+            break
+    if len(variants) >= limit:
+        break
+
+non_401 = []
+saved = []
+
+for idx, (m, fname, url) in enumerate(variants, 1):
+    req = urllib.request.Request(url, method=m, headers={"User-Agent": "curl/8.0"})
+    try:
+        with urllib.request.urlopen(req, timeout=6) as resp:
+            code = resp.getcode()
+            body = b"" if m == "HEAD" else resp.read(2 * 1024 * 1024)
+    except urllib.error.HTTPError as e:
+        code = e.code
+        body = b""
+        if m != "HEAD":
+            try:
+                body = e.read(2048)
+            except Exception:
+                pass
+    except Exception as e:
+        code = f"ERR:{type(e).__name__}"
+        body = b""
+
+    if str(code) != "401":
+        non_401.append(f"[{idx}/{len(variants)}] {m} {url} -> {code} ({len(body)} bytes)")
+        if m == "GET" and code == 200 and b"<title>unauthorized</title>" not in body.lower():
+            safe = re.sub(r"[^A-Za-z0-9._-]", "_", fname)
+            out_path = os.path.join("out", f"{idx}_{safe}")
+            with open(out_path, "wb") as out_fh:
+                out_fh.write(body)
+            saved.append(out_path)
+
+summary = (
+    f"Varianti alternative testate: {len(variants)}\n"
+    f"Risposte diverse da 401: {len(non_401)}\n"
+    f"File salvati: {len(saved)}\n"
+)
+for line in non_401:
+    summary += line + "\n"
+
+with open("out/alt_variants_summary.txt", "w", encoding="utf-8") as sf:
+    sf.write(summary)
+
+print(summary.strip())
+PY
+          ls -la out/
+
+      - name: Upload alternative variants artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: r2-alt-variants-report
+          path: out/*
