@@ -1,0 +1,128 @@
+name: Cloudflare R2 Mixed 1000 Probes
+
+on:
+  workflow_dispatch:
+    inputs:
+      limit:
+        description: "Numero massimo di varianti da testare (fino a 1000)"
+        required: true
+        default: "1000"
+        type: string
+
+jobs:
+  mixed-1000:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    steps:
+      - name: Run up to 1000 mixed HTTP probes on R2
+        env:
+          PROBE_LIMIT: ${{ inputs.limit }}
+          R2_BASE: "https://pub-dfa806950341490e96434fa793d56a3e.r2.dev"
+        run: |
+          set -euo pipefail
+          mkdir -p out
+
+          python3 - <<'PY'
+import concurrent.futures
+import os
+import re
+import urllib.error
+import urllib.request
+
+base = os.environ["R2_BASE"].rstrip("/")
+try:
+    limit = int(os.environ.get("PROBE_LIMIT", "1000"))
+except ValueError:
+    limit = 1000
+limit = max(1, min(limit, 1000))
+
+files = [
+    "viogpu.inf", "viogpu.sys", "viogpu.cat",
+    "viogpudo.inf", "viogpudo.sys", "viogpudo.cat",
+    "viogpu.pdb", "viogpudo.pdb"
+]
+dirs = [
+    "", "viogpu", "viogpu/amd64", "viogpu/arm64", "viogpu/x86",
+    "w11/amd64", "w11/arm64", "w10/amd64", "w10/x86",
+    "drivers", "driver", "virtio", "virtio-win", "pkg", "files"
+]
+queries = ["", "?raw=1", "?download=1", "?alt=media", "?v=1", "?v=2"]
+methods = ["GET", "HEAD", "OPTIONS"]
+header_sets = [
+    {"User-Agent": "curl/8.0"},
+    {"User-Agent": "Mozilla/5.0", "Range": "bytes=0-1023"},
+]
+
+probes = []
+for m in methods:
+    for hdrs in header_sets:
+        for d in dirs:
+            for f in files:
+                for q in queries:
+                    rel = f"{d}/{f}" if d else f
+                    probes.append((m, hdrs, f, f"{base}/{rel}{q}"))
+                    if len(probes) >= limit:
+                        break
+                if len(probes) >= limit:
+                    break
+            if len(probes) >= limit:
+                break
+        if len(probes) >= limit:
+            break
+    if len(probes) >= limit:
+        break
+
+non_401 = []
+saved = []
+
+def run_probe(entry):
+    idx, (method, hdrs, fname, url) = entry
+    req = urllib.request.Request(url, method=method, headers=hdrs)
+    try:
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            code = resp.getcode()
+            body = b"" if method == "HEAD" else resp.read(2 * 1024 * 1024)
+            return idx, method, hdrs, fname, url, code, body
+    except urllib.error.HTTPError as e:
+        body = b""
+        if method != "HEAD":
+            try:
+                body = e.read(2048)
+            except Exception:
+                pass
+        return idx, method, hdrs, fname, url, e.code, body
+    except Exception as e:
+        return idx, method, hdrs, fname, url, f"ERR:{type(e).__name__}", b""
+
+with concurrent.futures.ThreadPoolExecutor(max_workers=24) as pool:
+    for idx, method, hdrs, fname, url, code, body in pool.map(run_probe, enumerate(probes, 1)):
+        if str(code) != "401":
+            tag = "range" if "Range" in hdrs else hdrs.get("User-Agent", "")
+            non_401.append(f"[{idx}/{len(probes)}] {method} ({tag}) {url} -> {code} ({len(body)} bytes)")
+            if method == "GET" and code == 200 and b"<title>unauthorized</title>" not in body.lower():
+                clean = re.sub(r"[^A-Za-z0-9._-]", "_", fname)
+                out_path = os.path.join("out", f"{idx}_{clean}")
+                with open(out_path, "wb") as out_fh:
+                    out_fh.write(body)
+                saved.append(out_path)
+
+summary = (
+    f"Varianti miste testate: {len(probes)}\n"
+    f"Risposte diverse da 401: {len(non_401)}\n"
+    f"File salvati: {len(saved)}\n"
+)
+for line in non_401:
+    summary += line + "\n"
+
+with open("out/combined_1000_summary.txt", "w", encoding="utf-8") as sf:
+    sf.write(summary)
+
+print(summary.strip())
+PY
+          ls -la out/
+
+      - name: Upload mixed probes artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: r2-mixed-1000-report
+          path: out/*
