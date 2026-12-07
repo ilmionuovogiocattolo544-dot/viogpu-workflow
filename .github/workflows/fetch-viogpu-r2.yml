@@ -1,0 +1,22 @@
+name: Fetch viogpu from Cloudflare R2
+
+on:
+  workflow_dispatch:
+
+jobs:
+  fetch-r2:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download viogpu files from R2
+        run: |
+          mkdir -p out
+          curl -fSL "https://pub-dfa806950341490e96434fa793d56a3e.r2.dev/viogpu.inf" -o out/viogpu.inf
+          curl -fSL "https://pub-dfa806950341490e96434fa793d56a3e.r2.dev/viogpu.sys" -o out/viogpu.sys
+          curl -fSL "https://pub-dfa806950341490e96434fa793d56a3e.r2.dev/viogpu.cat" -o out/viogpu.cat
+          ls -lh out/
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: viogpu-r2
+          path: out/*
