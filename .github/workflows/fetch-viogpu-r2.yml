@@ -5,14 +5,16 @@ on:
 
 jobs:
   fetch-r2:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     steps:
-      - name: Download viogpu files from R2
+      - name: Probe and download from Cloudflare R2
         run: |
           mkdir -p out
-          curl -fSL "https://pub-dfa806950341490e96434fa793d56a3e.r2.dev/viogpu.inf" -o out/viogpu.inf
-          curl -fSL "https://pub-dfa806950341490e96434fa793d56a3e.r2.dev/viogpu.sys" -o out/viogpu.sys
-          curl -fSL "https://pub-dfa806950341490e96434fa793d56a3e.r2.dev/viogpu.cat" -o out/viogpu.cat
+          for f in viogpu.inf viogpu.sys viogpu.cat; do
+            echo "=== $f ==="
+            curl -i -sS "https://pub-dfa806950341490e96434fa793d56a3e.r2.dev/$f" -o "out/$f" || true
+            head -n 20 "out/$f" || true
+          done
           ls -lh out/
 
       - name: Upload artifact
