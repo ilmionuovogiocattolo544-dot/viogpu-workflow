@@ -1,0 +1,73 @@
+name: Cloudflare R2 Parallel Matrix
+
+on:
+  workflow_dispatch:
+    inputs:
+      profile:
+        description: "Profilo richiesta (get_raw, get_dl, head_check)"
+        required: true
+        default: "get_raw"
+        type: choice
+        options:
+          - get_raw
+          - get_dl
+          - head_check
+
+jobs:
+  matrix-probe:
+    runs-on: ubuntu-26.04
+    strategy:
+      fail-fast: false
+      matrix:
+        driver_file:
+          - viogpu.inf
+          - viogpu.sys
+          - viogpu.cat
+    steps:
+      - name: Probe R2 for ${{ matrix.driver_file }} (${{ inputs.profile }})
+        env:
+          DRIVER_FILE: ${{ matrix.driver_file }}
+          PROFILE: ${{ inputs.profile }}
+          R2_BASE: "https://pub-dfa806950341490e96434fa793d56a3e.r2.dev"
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          REPORT="out/matrix_${DRIVER_FILE}_${PROFILE}.txt"
+
+          case "$PROFILE" in
+            get_raw)
+              URL="$R2_BASE/$DRIVER_FILE?raw=1"
+              CODE=$(curl -sS -L --max-time 8 -o /tmp/mp.bin -w "%{http_code}" "$URL" 2>/dev/null || echo "ERR")
+              ;;
+            get_dl)
+              URL="$R2_BASE/$DRIVER_FILE?download=1"
+              CODE=$(curl -sS -L --max-time 8 -o /tmp/mp.bin -w "%{http_code}" "$URL" 2>/dev/null || echo "ERR")
+              ;;
+            head_check)
+              URL="$R2_BASE/$DRIVER_FILE"
+              : > /tmp/mp.bin
+              CODE=$(curl -sS -I -L --max-time 8 -o /tmp/mp.hdr -w "%{http_code}" "$URL" 2>/dev/null || echo "ERR")
+              ;;
+          esac
+
+          BYTES=$(wc -c < /tmp/mp.bin)
+          {
+            echo "File: $DRIVER_FILE"
+            echo "Profilo: $PROFILE"
+            echo "URL: $URL"
+            echo "HTTP: $CODE"
+            echo "Bytes: $BYTES"
+          } > "$REPORT"
+
+          if [ "$PROFILE" != "head_check" ] && [ "$CODE" = "200" ] && ! grep -qi "<title>unauthorized</title>" /tmp/mp.bin 2>/dev/null; then
+            cp /tmp/mp.bin "out/$DRIVER_FILE"
+            echo "Salvato out/$DRIVER_FILE" >> "$REPORT"
+          fi
+
+          cat "$REPORT"
+
+      - name: Upload matrix job artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: r2-matrix-${{ matrix.driver_file }}-${{ inputs.profile }}
+          path: out/*
