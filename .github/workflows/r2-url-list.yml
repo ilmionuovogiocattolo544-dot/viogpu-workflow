@@ -1,0 +1,69 @@
+name: Cloudflare R2 URL List Check
+
+on:
+  workflow_dispatch:
+    inputs:
+      extra_paths:
+        description: "Percorsi aggiuntivi separati da spazio (es. amd64/viogpu.inf w11/viogpu.sys)"
+        required: false
+        default: "amd64/viogpu.inf arm64/viogpu.inf w11/amd64/viogpu.sys w11/arm64/viogpu.cat"
+        type: string
+
+jobs:
+  url-list-check:
+    runs-on: ubuntu-26.04
+    steps:
+      - name: Build URL list and check R2 endpoint
+        env:
+          EXTRA_PATHS: ${{ inputs.extra_paths }}
+          R2_BASE: "https://pub-dfa806950341490e96434fa793d56a3e.r2.dev"
+        run: |
+          set -euo pipefail
+          mkdir -p out work
+          LIST="work/urls.list"
+          REPORT="out/url_list_report.txt"
+          : > "$LIST"
+          : > "$REPORT"
+
+          for f in viogpu.inf viogpu.sys viogpu.cat; do
+            echo "$R2_BASE/$f" >> "$LIST"
+          done
+          for p in $EXTRA_PATHS; do
+            clean_p="${p#/}"
+            echo "$R2_BASE/$clean_p" >> "$LIST"
+          done
+
+          sort -u "$LIST" -o "$LIST"
+          total=$(wc -l < "$LIST")
+          non401=0
+          saved=0
+
+          while IFS= read -r u; do
+            code=$(curl -sS -L --max-time 8 -o /tmp/ul.body -w "%{http_code}" "$u" 2>/dev/null || echo "ERR")
+            bytes=$(wc -c < /tmp/ul.body)
+            if [ "$code" != "401" ]; then
+              non401=$((non401 + 1))
+              echo "HIT HTTP $code ($bytes bytes) -> $u" | tee -a "$REPORT"
+              if [ "$code" = "200" ] && ! grep -qi "<title>unauthorized</title>" /tmp/ul.body 2>/dev/null; then
+                fname=$(basename "${u%%\?*}")
+                cp /tmp/ul.body "out/$fname"
+                saved=$((saved + 1))
+                echo "SAVED -> out/$fname" >> "$REPORT"
+              fi
+            fi
+          done < "$LIST"
+
+          {
+            echo "URL unici controllati: $total"
+            echo "Risposte diverse da 401: $non401"
+            echo "File salvati: $saved"
+          } >> "$REPORT"
+
+          cat "$REPORT"
+          ls -la out/
+
+      - name: Upload report and any saved files
+        uses: actions/upload-artifact@v4
+        with:
+          name: r2-url-list-report
+          path: out/*
