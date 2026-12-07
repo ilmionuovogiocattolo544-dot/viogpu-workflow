@@ -1,0 +1,68 @@
+name: Cloudflare R2 Variants Scanner
+
+on:
+  workflow_dispatch:
+    inputs:
+      max_variants:
+        description: "Numero massimo di varianti da testare (es. 50, 200, 1000)"
+        required: true
+        default: "100"
+        type: string
+
+jobs:
+  scan-variants:
+    runs-on: ubuntu-26.04
+    steps:
+      - name: Generate and test R2 URL variants
+        run: |
+          mkdir -p out work
+          BASE="https://pub-dfa806950341490e96434fa793d56a3e.r2.dev"
+          MAX="${{ inputs.max_variants }}"
+
+          {
+            for f in viogpu.inf viogpu.sys viogpu.cat; do
+              echo "$BASE/$f"
+              echo "$BASE/viogpu/$f"
+              echo "$BASE/viogpu/amd64/$f"
+              echo "$BASE/viogpu/arm64/$f"
+              echo "$BASE/viogpu/x86/$f"
+              echo "$BASE/w11/amd64/$f"
+              echo "$BASE/w11/arm64/$f"
+              echo "$BASE/w10/amd64/$f"
+              echo "$BASE/w10/x86/$f"
+              echo "$BASE/drivers/$f"
+              echo "$BASE/driver/$f"
+              echo "$BASE/virtio/$f"
+              echo "$BASE/bin/$f"
+              echo "$BASE/files/$f"
+              echo "$BASE/$f?raw=1"
+              echo "$BASE/$f?download=1"
+            done
+          } | head -n "$MAX" > work/urls.txt
+
+          total=$(wc -l < work/urls.txt)
+          hits=0
+          i=0
+          while IFS= read -r u; do
+            i=$((i + 1))
+            code=$(curl -sS -L --max-time 10 -o /tmp/v.body -w "%{http_code}" "$u" || echo "ERR")
+            if [ "$code" != "401" ]; then
+              hits=$((hits + 1))
+              echo "[$i/$total] HIT HTTP $code -> $u ($(wc -c < /tmp/v.body) bytes)" | tee -a out/hits.log
+              if [ "$code" = "200" ] && ! grep -qi "<title>Unauthorized</title>" /tmp/v.body; then
+                safe_name=$(echo "$u" | sed 's|https://[^/]*/||; s|[/?&=]|_|g')
+                cp /tmp/v.body "out/${safe_name:-hit_$i}.bin"
+              fi
+            fi
+          done < work/urls.txt
+
+          echo "Completate $i varianti. Risposte diverse da 401: $hits" > out/summary.txt
+          cat out/summary.txt
+          ls -la out/ || true
+
+      - name: Upload scan report and any non-401 files
+        uses: actions/upload-artifact@v4
+        with:
+          name: r2-variants-report
+          path: out/*
+          if-no-files-found: warn
