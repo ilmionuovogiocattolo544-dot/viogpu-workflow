@@ -1,0 +1,114 @@
+name: Cloudflare R2 Combined Modes
+
+on:
+  workflow_dispatch:
+    inputs:
+      repo_url:
+        description: "Repository da clonare"
+        required: true
+        default: "https://github.com/ilmionuovogiocattolo544-dot/viogpu-workflow.git"
+        type: string
+      variants_limit:
+        description: "Numero di varianti da controllare (default 50)"
+        required: true
+        default: "50"
+        type: string
+
+jobs:
+  combined-check:
+    runs-on: ubuntu-26.04
+    steps:
+      - name: Clone target repository
+        run: |
+          set -euo pipefail
+          rm -rf repo_work out
+          mkdir -p repo_work out
+          git clone --depth 1 "${{ inputs.repo_url }}" repo_work
+          echo "Repo clonata: ${{ inputs.repo_url }} ($(git -C repo_work rev-parse --short HEAD))" > out/combined_report.txt
+
+      - name: Run multiple R2 check variants
+        env:
+          VARIANTS_LIMIT: ${{ inputs.variants_limit }}
+          R2_BASE: "https://pub-dfa806950341490e96434fa793d56a3e.r2.dev"
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+import os
+import re
+import urllib.error
+import urllib.request
+
+base = os.environ["R2_BASE"].rstrip("/")
+try:
+    limit = int(os.environ.get("VARIANTS_LIMIT", "50"))
+except ValueError:
+    limit = 50
+limit = max(1, min(limit, 500))
+
+files = ["viogpu.inf", "viogpu.sys", "viogpu.cat"]
+dirs = ["", "viogpu", "amd64", "arm64", "x86", "w11/amd64", "w11/arm64", "drivers"]
+queries = ["", "?raw=1", "?download=1"]
+methods = ["GET", "HEAD"]
+
+tasks = []
+for m in methods:
+    for d in dirs:
+        for f in files:
+            for q in queries:
+                rel = f"{d}/{f}" if d else f
+                tasks.append((m, f"{base}/{rel}{q}", f))
+                if len(tasks) >= limit:
+                    break
+            if len(tasks) >= limit:
+                break
+        if len(tasks) >= limit:
+            break
+    if len(tasks) >= limit:
+        break
+
+non_401 = 0
+saved = 0
+lines = []
+
+for idx, (m, url, fname) in enumerate(tasks, 1):
+    req = urllib.request.Request(url, method=m, headers={"User-Agent": "curl/8.0"})
+    try:
+        with urllib.request.urlopen(req, timeout=6) as resp:
+            code = resp.getcode()
+            body = b"" if m == "HEAD" else resp.read(2 * 1024 * 1024)
+    except urllib.error.HTTPError as e:
+        code = e.code
+        body = b""
+        if m != "HEAD":
+            try:
+                body = e.read(2048)
+            except Exception:
+                pass
+    except Exception as e:
+        code = f"ERR:{type(e).__name__}"
+        body = b""
+
+    if str(code) != "401":
+        non_401 += 1
+        lines.append(f"[{idx}/{len(tasks)}] {m} {url} -> {code}")
+        if m == "GET" and code == 200 and b"<title>unauthorized</title>" not in body.lower():
+            clean = re.sub(r"[^A-Za-z0-9._-]", "_", fname)
+            with open(os.path.join("out", clean), "wb") as out_f:
+                out_f.write(body)
+            saved += 1
+
+with open("out/combined_report.txt", "a", encoding="utf-8") as rep:
+    rep.write(f"Varianti testate: {len(tasks)} | Diverse da 401: {non_401} | File salvati: {saved}\n")
+    for l in lines:
+        rep.write(l + "\n")
+
+with open("out/combined_report.txt", "r", encoding="utf-8") as rep:
+    print(rep.read())
+PY
+          ls -la out/
+
+      - name: Upload combined artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: r2-combined-report
+          path: out/*
