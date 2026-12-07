@@ -12,22 +12,27 @@ on:
 jobs:
   run-1000-modes:
     runs-on: ubuntu-26.04
+    timeout-minutes: 10
     steps:
-      - name: Generate up to 1000 R2 request modes and test
+      - name: Run up to 1000 R2 request modes in parallel
         env:
           VARIANT_COUNT: ${{ inputs.count }}
+          R2_BASE_URL: "https://pub-dfa806950341490e96434fa793d56a3e.r2.dev"
         run: |
-          set -e
+          set -euo pipefail
           mkdir -p out work
-          BASE="https://pub-dfa806950341490e96434fa793d56a3e.r2.dev"
 
-          python3 - "$BASE" "$VARIANT_COUNT" <<'PY' > work/modes.txt
-import sys
+          python3 - <<'PY'
+import concurrent.futures
+import os
+import re
+import urllib.error
+import urllib.request
 
-base = sys.argv[1]
+base = os.environ["R2_BASE_URL"].rstrip("/")
 try:
-    limit = int(sys.argv[2])
-except Exception:
+    limit = int(os.environ.get("VARIANT_COUNT", "1000"))
+except ValueError:
     limit = 1000
 limit = max(1, min(limit, 1000))
 
@@ -51,7 +56,7 @@ for m in methods:
         for f in files:
             for q in queries:
                 path = f"{d}/{f}" if d else f
-                modes.append(f"{m}\t{base}/{path}{q}")
+                modes.append((m, f"{base}/{path}{q}"))
                 if len(modes) >= limit:
                     break
             if len(modes) >= limit:
@@ -61,37 +66,56 @@ for m in methods:
     if len(modes) >= limit:
         break
 
-for idx, item in enumerate(modes, 1):
-    print(f"{idx}\t{item}")
+non_401 = []
+saved_files = []
+
+def check_mode(item):
+    idx, (method, url) = item
+    req = urllib.request.Request(url, method=method, headers={"User-Agent": "Mozilla/5.0"})
+    try:
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            code = resp.getcode()
+            body = b"" if method == "HEAD" else resp.read(2 * 1024 * 1024)
+            return idx, method, url, code, body
+    except urllib.error.HTTPError as e:
+        body = b""
+        try:
+            if method != "HEAD":
+                body = e.read(4096)
+        except Exception:
+            pass
+        return idx, method, url, e.code, body
+    except Exception as e:
+        return idx, method, url, f"ERR:{type(e).__name__}", b""
+
+with concurrent.futures.ThreadPoolExecutor(max_workers=20) as pool:
+    for idx, method, url, code, body in pool.map(check_mode, enumerate(modes, 1)):
+        if str(code) != "401":
+            line = f"[{idx}/{len(modes)}] {method} {url} -> {code} ({len(body)} bytes)"
+            non_401.append(line)
+            if method == "GET" and code == 200 and b"<title>Unauthorized</title>" not in body.lower():
+                safe = re.sub(r"[^A-Za-z0-9._-]", "_", url.split("://", 1)[-1].split("/", 1)[-1]) or f"hit_{idx}"
+                out_path = os.path.join("out", f"{safe}.bin")
+                with open(out_path, "wb") as fh:
+                    fh.write(body)
+                saved_files.append(out_path)
+
+with open("out/non401.log", "w", encoding="utf-8") as lf:
+    lf.write("\n".join(non_401) + ("\n" if non_401 else ""))
+
+report = (
+    f"Varianti testate: {len(modes)}\n"
+    f"Risposte diverse da 401: {len(non_401)}\n"
+    f"File salvati: {len(saved_files)}\n"
+)
+with open("out/report.txt", "w", encoding="utf-8") as rf:
+    rf.write(report)
+
+print(report.strip())
 PY
+          ls -la out/
 
-          total=$(wc -l < work/modes.txt)
-          echo "Varianti generate: $total"
-          non401=0
-          idx=0
-          while IFS=$'\t' read -r num method url; do
-            idx=$((idx + 1))
-            if [ "$method" = "HEAD" ]; then
-              code=$(curl -sS -I -L --max-time 8 -o /tmp/m.out -w "%{http_code}" "$url" 2>/dev/null || echo "ERR")
-            else
-              code=$(curl -sS -L --max-time 8 -o /tmp/m.out -w "%{http_code}" "$url" 2>/dev/null || echo "ERR")
-            fi
-
-            if [ "$code" != "401" ]; then
-              non401=$((non401 + 1))
-              echo "[$num/$total] $method $url -> HTTP $code" | tee -a out/non401.log
-              if [ "$method" = "GET" ] && [ "$code" = "200" ] && ! grep -qi "<title>Unauthorized</title>" /tmp/m.out 2>/dev/null; then
-                safe=$(echo "$url" | sed 's|https://[^/]*/||; s|[/?&=]|_|g')
-                cp /tmp/m.out "out/${safe:-hit_$num}.bin"
-              fi
-            fi
-          done < work/modes.txt
-
-          echo "Totale varianti testate: $idx | Risposte diverse da 401: $non401" > out/report.txt
-          cat out/report.txt
-          ls -la out/ || true
-
-      - name: Upload report and any non-401 results
+      - name: Upload report and any non-401 files
         uses: actions/upload-artifact@v4
         with:
           name: r2-1000-modes-report
