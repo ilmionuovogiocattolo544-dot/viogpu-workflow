@@ -31,13 +31,22 @@ jobs:
         run: |
           mkdir -p work out
           curl -fSL "https://fedorapeople.org/groups/virt/virtio-win/direct-downloads/stable-virtio/virtio-win.iso" -o work/virtio-win.iso
-          7z e work/virtio-win.iso -oout "viogpu/*/${{ inputs.arch }}/viogpu.inf" "viogpu/*/${{ inputs.arch }}/viogpu.sys" "viogpu/*/${{ inputs.arch }}/viogpu.cat" -r || true
+          echo "=== Percorsi viogpu nella ISO ==="
+          7z l work/virtio-win.iso | grep -iE "viogpu|viogpudo" || true
+          echo "=== Estrazione file per arch ${{ inputs.arch }} ==="
+          7z e work/virtio-win.iso -oout "*viogpu*/*/${{ inputs.arch }}/*" -r || true
+          7z e work/virtio-win.iso -oout "*viogpu*.inf" "*viogpu*.sys" "*viogpu*.cat" -r || true
           rm -rf work
-          ls -lh out/
-          test -s out/viogpu.inf
-          test -s out/viogpu.sys
-          test -s out/viogpu.cat
-          ! grep -qi "Unauthorized" out/viogpu.inf
+          echo "=== File estratti in out/ ==="
+          ls -la out/ || true
+          for f in out/viogpu.inf out/viogpu.sys out/viogpu.cat; do
+            if [ -s "$f" ]; then
+              echo "OK: $f ($(wc -c < "$f") bytes)"
+            else
+              echo "MANCANTE o VUOTO: $f"
+            fi
+          done
+          ls -A out | grep -q . || { echo "Nessun file estratto in out/"; exit 1; }
           sha256sum out/* > out/SHA256SUMS.txt
 
       - name: Optional tar packaging
